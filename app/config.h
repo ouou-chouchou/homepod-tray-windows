@@ -10,6 +10,22 @@ namespace hp {
 
 enum class Source { Apps = 0, CableRecord = 1 };
 enum class Output { HomePodOnly = 0, Both = 1, LocalOnly = 2 };
+enum class LatencyMode {
+    Standard = 0,
+    Low = 1,
+    UltraLow = 2,
+    VeryLow = 3,
+    Minimum = 4,
+};
+inline constexpr int kLatencyModeCount = 5;
+
+struct LatencyPreset {
+    int localBufferMs = 200;
+    int protocolLatencyMs = 1500;
+    int protocolMinMs = 250;
+    int protocolMaxMs = 2000;
+};
+LatencyPreset latencyPreset(LatencyMode mode);
 
 struct Config {
     std::string receiverName;
@@ -19,6 +35,7 @@ struct Config {
     std::string cable = "CABLE";         // keyword matching the virtual cable endpoints
     Source source = Source::Apps;
     Output output = Output::HomePodOnly;
+    LatencyMode latency = LatencyMode::Standard;
     int volume = 30;                     // HomePod volume 0..100
     bool autoReconnect = true;
     bool autoConnect = false;            // connect right after the program starts

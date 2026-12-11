@@ -39,7 +39,7 @@ constexpr wchar_t kRunValue[] = L"HomePodTray-v0.2";
 constexpr int kBaseWidth = 720, kBaseHeight = 656;
 
 enum Id : int {
-    IdReceiver = 101, IdSearch, IdIp, IdSource, IdCable, IdApps, IdRefreshApps, IdMixer, IdOutput, IdVolume,
+    IdReceiver = 101, IdSearch, IdIp, IdSource, IdCable, IdApps, IdRefreshApps, IdMixer, IdOutput, IdLatency, IdVolume,
     IdReconnect, IdAutoConnect, IdAutostart, IdConnect, IdDisconnect, IdApply, IdLog, IdStatus,
     MenuShow = 1001, MenuConnect, MenuDisconnect, MenuLog, MenuQuit,
 };
@@ -51,7 +51,7 @@ HWND window;
 HFONT font, boldFont;
 UINT dpi = 96;
 std::vector<Placed> placed;
-HWND cReceiver, cSearch, cIp, cSource, cCable, cApps, cOutput, cVolume, cVolumeLabel, cReconnect, cAutoConnect,
+HWND cReceiver, cSearch, cIp, cSource, cCable, cApps, cOutput, cLatency, cVolume, cVolumeLabel, cReconnect, cAutoConnect,
     cAutostart, cConnect, cDisconnect, cApply, cStatus;
 UINT taskbarCreated;
 HICON iconNormal, iconWarning;
@@ -162,7 +162,9 @@ void createControls() {
         SS_LEFT, 20, 338, 680, 36);
 
     add(L"STATIC", L"播放到", SS_LEFT, 20, 386, 88, 22);
-    cOutput = add(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 110, 382, 330, 200, IdOutput);
+    cOutput = add(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 110, 382, 240, 200, IdOutput);
+    add(L"STATIC", L"延迟调节", SS_LEFT, 370, 386, 68, 22);
+    cLatency = add(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 440, 382, 260, 220, IdLatency);
 
     add(L"STATIC", L"HomePod 音量", SS_LEFT, 20, 424, 88, 22);
     cVolume = add(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 104, 418, 530, 30, IdVolume);
@@ -187,6 +189,14 @@ void createControls() {
         SendMessageW(cSource, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
     for (const wchar_t* s : {L"仅 HomePod", L"HomePod + 电脑默认输出", L"仅电脑默认输出（测试用）"})
         SendMessageW(cOutput, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
+    for (const wchar_t* s : {
+             L"标准（约 1.8 秒，最稳定）",
+             L"较低（约 0.6 秒，更跟手）",
+             L"低（约 0.35 秒，推荐）",
+             L"很低（约 0.25 秒）",
+             L"最低（约 0.2 秒，需网络好）",
+         })
+        SendMessageW(cLatency, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
     makeFonts();
     layout();
 }
@@ -323,6 +333,7 @@ void syncControls() {
     SetWindowTextW(cCable, wide(config.cable).c_str());
     SendMessageW(cSource, CB_SETCURSEL, WPARAM(int(config.source)), 0);
     SendMessageW(cOutput, CB_SETCURSEL, WPARAM(int(config.output)), 0);
+    SendMessageW(cLatency, CB_SETCURSEL, WPARAM(int(config.latency)), 0);
     SendMessageW(cVolume, TBM_SETPOS, TRUE, config.volume);
     SetWindowTextW(cVolumeLabel, std::to_wstring(config.volume).c_str());
     Button_SetCheck(cReconnect, config.autoReconnect ? BST_CHECKED : BST_UNCHECKED);
@@ -346,6 +357,7 @@ void readControls() {
     config.cable = cable.empty() ? "CABLE" : cable;
     config.source = Source(std::clamp(int(SendMessageW(cSource, CB_GETCURSEL, 0, 0)), 0, 1));
     config.output = Output(std::clamp(int(SendMessageW(cOutput, CB_GETCURSEL, 0, 0)), 0, 2));
+    config.latency = LatencyMode(std::clamp(int(SendMessageW(cLatency, CB_GETCURSEL, 0, 0)), 0, kLatencyModeCount - 1));
     config.autoReconnect = Button_GetCheck(cReconnect) == BST_CHECKED;
     config.autoConnect = Button_GetCheck(cAutoConnect) == BST_CHECKED;
 }
@@ -433,7 +445,8 @@ std::wstring statusText(const EngineStatus& s, bool running) {
     for (const auto& w : s.warnings) text += "\r\n⚠ " + w;
     if (running && s.output != Output::LocalOnly &&
         (s.state == EngineStatus::State::Streaming || s.state == EngineStatus::State::Waiting)) {
-        text += "\r\n缓冲 " + std::to_string(int(s.bufferMs + 0.5)) + " ms · 时钟补偿 " + fmt1(s.ppm) +
+        text += "\r\n缓冲 " + std::to_string(int(s.bufferMs + 0.5)) + " ms · 延迟 " +
+                std::to_string(s.protocolLatencyMs) + " ms · 时钟补偿 " + fmt1(s.ppm) +
                 " ppm · 欠载 " + std::to_string(s.underflows) + " · 重传请求 " + std::to_string(s.retransmits) +
                 " · 自动重连 " + std::to_string(s.reconnects) + " 次";
         if (!s.format.empty()) text += " · 采集格式 " + s.format;
@@ -595,6 +608,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IdSource:
         case IdOutput:
             if (code == CBN_SELCHANGE) settingChanged();
+            break;
+        case IdLatency:
+            if (code == CBN_SELCHANGE) {
+                settingChanged();
+                if (engine->running() && validateForConnect(hwnd)) engine->start(config);
+            }
             break;
         case IdReconnect:
         case IdAutoConnect:

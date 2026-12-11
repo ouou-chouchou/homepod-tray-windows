@@ -44,7 +44,7 @@ public:
     Capture(const Capture&) = delete;
     Capture& operator=(const Capture&) = delete;
 
-    void start(Source source, const std::string& cableKeyword);
+    void start(Source source, const std::string& cableKeyword, double targetBufferSec = 0.20);
     void stop();
     void setTargets(std::vector<Target> targets);    // Source::Apps
     // Set by the network thread: true while the sender is consuming the
@@ -67,6 +67,7 @@ private:
     PcmRing* local_;
     Source source_ = Source::Apps;
     std::string cable_;
+    double targetBufferSec_ = 0.20;
     std::thread worker_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> flowing_{false};

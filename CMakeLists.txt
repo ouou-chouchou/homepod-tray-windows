@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(HomePodTray VERSION 0.2.1 LANGUAGES C CXX RC)
+project(HomePodTray VERSION 0.2.2 LANGUAGES C CXX RC)
 
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(CMAKE_CXX_STANDARD 20)
@@ -31,7 +31,7 @@ add_executable(HomePodTray WIN32
     app/selftest.cpp
     app/resources.rc
     app/app.manifest)
-target_link_libraries(HomePodTray PRIVATE raop_sender ole32 uuid mmdevapi avrt shell32 advapi32 comctl32 iphlpapi ws2_32)
+target_link_libraries(HomePodTray PRIVATE raop_sender ole32 uuid mmdevapi avrt winmm shell32 advapi32 comctl32 iphlpapi ws2_32)
 target_compile_definitions(HomePodTray PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 target_compile_options(HomePodTray PRIVATE /utf-8 /W4 /permissive- /wd4324)
 

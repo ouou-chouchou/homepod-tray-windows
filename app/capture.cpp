@@ -252,10 +252,11 @@ Capture::~Capture() {
     if (wake_) CloseHandle(wake_);
 }
 
-void Capture::start(Source source, const std::string& cableKeyword) {
+void Capture::start(Source source, const std::string& cableKeyword, double targetBufferSec) {
     stop();
     source_ = source;
     cable_ = cableKeyword;
+    targetBufferSec_ = std::clamp(targetBufferSec, 0.01, 0.50);
     stop_ = false;
     {
         std::lock_guard lock(mutex_);
@@ -422,7 +423,11 @@ void Capture::run() {
 
     std::vector<std::unique_ptr<Src>> sources;
     ReconcileState reconcileState;
-    DriftController drift(0.20);
+    DriftController drift(targetBufferSec_);
+    // Keep liveWindow below targetBufferSec so pausing clears flowing_ before the ring empties
+    // (avoiding a false activeUnderflow count on every pause in low-latency modes).
+    const auto liveWindow = std::chrono::milliseconds(std::clamp(int(targetBufferSec_ * 1000.0) - 10, 20, 80));
+    const size_t mixSlack = std::min<size_t>(kMixSlackFrames, std::max<size_t>(441, size_t(kWireRate * targetBufferSec_ * 0.4)));
     std::vector<int16_t> mixed;
     auto lastUpdate = Clock::now();
     auto lastPublish = Clock::now();
@@ -465,10 +470,10 @@ void Capture::run() {
             }
         }
 
-        // Mix: align simultaneous live sources up to kMixSlackFrames (25 ms),
+        // Mix: align simultaneous live sources up to mixSlack,
         // but never let a paused or sparse source stall a continuously playing one.
         const auto isLive = [&](const Src& s) {
-            return s.lastPacket != Clock::time_point{} && (now - s.lastPacket < kLiveWindow);
+            return s.lastPacket != Clock::time_point{} && (now - s.lastPacket < liveWindow);
         };
         int liveCount = 0;
         size_t minFrames = SIZE_MAX, maxFrames = 0;
@@ -487,7 +492,7 @@ void Capture::run() {
             n = maxFrames;
         } else if (liveCount > 1) {
             if (minFrames > 0) n = minFrames;
-            else if (maxFrames > kMixSlackFrames) n = maxFrames - kMixSlackFrames / 2;
+            else if (maxFrames > mixSlack) n = maxFrames - mixSlack / 2;
         }
         if (n > 0) {
             mixed.resize(n * 2);

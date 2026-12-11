@@ -314,6 +314,12 @@ void RaopSender::setInputFormat(uint32_t sampleRate) {
     inputRate_ = sampleRate > 0 ? sampleRate : 48000;
 }
 
+void RaopSender::setLatencyFrames(uint32_t frames, uint32_t minFrames, uint32_t maxFrames) {
+    latency_ = std::clamp(frames, 441u, 88200u);         // 10 ms .. 2000 ms at 44.1 kHz
+    latencyMin_ = std::clamp(minFrames, 441u, latency_);
+    latencyMax_ = std::clamp(maxFrames, latency_, 176400u);
+}
+
 void RaopSender::setAuth(RaopDeviceInfo::Auth auth, bool airplay2,
                          const std::string& deviceId, const std::string& credsJson,
                          const std::string& password) {
@@ -480,7 +486,7 @@ void RaopSender::start(const std::string& host, uint16_t port, const std::string
     serverPort_ = controlPort_ = timingPort_ = 0;
     framesSent_ = 0;
     firstAudio_ = true;
-    playbackGate_ = {};
+    playbackGate_.reset();
     fadeIn_ = true;
     lastSample_[0] = lastSample_[1] = 0;
     audioStats_ = {};
@@ -1324,7 +1330,6 @@ void RaopSender::beginAuthChain_() {
 }
 
 void RaopSender::onPairingResponse_(int code, const Headers& headers, const std::string& body) {
-    (void)headers;
     if (state_ == State::Idle) return;
 
     // Once we're streaming the handshake is done; a late/duplicate
@@ -1349,8 +1354,10 @@ void RaopSender::onPairingResponse_(int code, const Headers& headers, const std:
     // anyway so the stream is at least established. Handled before the generic
     // non-2xx abort below so a RECORD 500 doesn't kill the session.
     if (pairStage_ == PairStage::Ap2Record) {
-        info_("Cast: AirPlay 2 RECORD reply ({}){}, proceeding to stream SETUP",
-              code, (code >= 200 && code < 300) ? " OK" : " (not accepted)");
+        const std::string lat = headerValue(headers, "audio-latency");
+        info_("Cast: AirPlay 2 RECORD reply ({}){}{}, proceeding to stream SETUP",
+              code, (code >= 200 && code < 300) ? " OK" : " (not accepted)",
+              lat.empty() ? std::string() : (" Audio-Latency=" + lat));
         sendAp2SetupStream_();
         return;
     }
@@ -1442,8 +1449,24 @@ void RaopSender::onPairingResponse_(int code, const Headers& headers, const std:
         afterAuthOk_();
         break;
     case PairStage::Ap2Info:
-        // GET /info acknowledged (device-capability plist; we don't need its
-        // contents for realtime audio), proceed to the session SETUP.
+        // GET /info acknowledged (device-capability plist); log reported audioLatencies for diagnostics.
+        if (auto root = airplay::bplist::decode(toBytes(body))) {
+            if (auto* lats = root->find("audioLatencies"); lats && lats->type == airplay::bplist::Value::Type::Arr) {
+                std::string summary;
+                for (const auto& entry : lats->arr) {
+                    auto* out = entry.find("outputLatencyMicros");
+                    auto* in = entry.find("inputLatencyMicros");
+                    auto* ty = entry.find("type");
+                    if (out || in) {
+                        if (!summary.empty()) summary += ", ";
+                        summary += "type=" + (ty ? std::to_string(ty->asInt()) : "?") +
+                                   " in=" + std::to_string(in ? in->asInt() / 1000 : 0) + "ms" +
+                                   " out=" + std::to_string(out ? out->asInt() / 1000 : 0) + "ms";
+                    }
+                }
+                if (!summary.empty()) info_("Cast: AirPlay 2 receiver audioLatencies: {}", summary);
+            }
+        }
         info_("Cast: AirPlay 2 GET /info ok, starting SETUP");
         sendAp2SetupSession_();
         break;
@@ -1927,8 +1950,8 @@ void RaopSender::sendAp2SetupStream_() {
     stream.emplace_back("controlPort", Value::integer(localControlPort_));
     stream.emplace_back("ct", Value::integer(2));        // ALAC
     stream.emplace_back("isMedia", Value::boolean(true));
-    stream.emplace_back("latencyMax", Value::integer(88200));
-    stream.emplace_back("latencyMin", Value::integer(11025));
+    stream.emplace_back("latencyMax", Value::integer(int64_t(latencyMax_)));
+    stream.emplace_back("latencyMin", Value::integer(int64_t(latencyMin_)));
     stream.emplace_back("shk", Value::bytes(ap2_->audioKey));
     stream.emplace_back("spf", Value::integer(352));     // samples per frame
     stream.emplace_back("sr", Value::integer(44100));
@@ -1967,8 +1990,8 @@ void RaopSender::handleAp2SetupStream_(const std::string& body) {
     // sense; reuse the data path for sync if the receiver didn't give one.
     if (controlPort_ == 0) controlPort_ = serverPort_;
     timingPort_ = serverPort_;   // NTP timing rides the same host
-    info_("Cast: AirPlay 2 stream SETUP ok, dataPort={} controlPort={}",
-          serverPort_, controlPort_);
+    info_("Cast: AirPlay 2 stream SETUP ok, dataPort={} controlPort={} (latency={} min={} max={})",
+          serverPort_, controlPort_, latency_, latencyMin_, latencyMax_);
     // AP2 realtime does NOT use RTSP RECORD, the Apple TV never replies to it
     // (it anchors the timeline via the SYNC/NTP channel). Go straight to
     // streaming; startStreaming_ pushes the initial volume + sync + RTP.

@@ -126,6 +126,12 @@ public:
     void setFeedbackTimeout(std::chrono::milliseconds timeout) { feedbackTimeout_ = timeout; }
     // Wait for AP2 event channel before RECORD and treat event-channel drops/decrypt errors as fatal.
     void setStrictEventChannel(bool strict) { strictEventChannel_ = strict; }
+    // Configure sender-side prebuffer gate threshold (44.1 kHz frames, default 8820 = 200 ms).
+    void setPrebufferFrames(size_t frames) { playbackGate_.setPrebufferFrames(frames); }
+    // Configure RAOP/AP2 timeline latency offset (44.1 kHz frames, default 66150 = 1500 ms)
+    // and AP2 stream SETUP latencyMin/latencyMax bounds. Call before start().
+    void setLatencyFrames(uint32_t frames, uint32_t minFrames = 11025, uint32_t maxFrames = 88200);
+    uint32_t latencyFrames() const { return latency_; }
 
     // Sample rate of the PCM in the ring (engine device rate). 44100
     // passes through; anything else is linear-resampled to 44100.
@@ -371,7 +377,9 @@ private:
     Clock::time_point clockStart_{};     // monotonic pacing reference
     uint64_t startTs_ = 0;       // NTP-derived start timestamp (pyatv model)
     uint64_t framesSent_ = 0;    // 44.1 kHz frames put on the wire
-    uint32_t latency_ = 22050 + 44100;   // fixed RAOP latency (pyatv)
+    uint32_t latency_ = 22050 + 44100;   // RAOP timeline latency (default 1500 ms)
+    uint32_t latencyMin_ = 11025;        // AP2 stream SETUP latencyMin (default 250 ms)
+    uint32_t latencyMax_ = 88200;        // AP2 stream SETUP latencyMax (default 2000 ms)
     uint16_t seq_ = 0;           // RTP sequence number
     bool     firstAudio_ = true; // marker bit on the first audio packet
     bool captureActive_ = true;

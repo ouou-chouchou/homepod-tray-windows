@@ -130,6 +130,19 @@ void testDrift() {
         check(minQ > 0.17 * 44100, "no deep undershoot after a 460 ms start (min " + std::to_string(int(minQ / 44.1)) + " ms)");
         check(maxLate < 10, "settled within 10 ms of target after 5 min");
     }
+    for (double targetSec : {0.06, 0.04}) {
+        hp::DriftController c(targetSec);
+        double queued = targetSec * 44100, minQ = 1e9, maxQ = 0;
+        for (int step = 0; step < 100 * 600; ++step) {
+            const double adjust = c.update(queued / 44100, 0.01, true);
+            queued += 441 * (1 + 250e-6) / adjust - 441;
+            if (step > 100 * 120) { minQ = std::min(minQ, queued); maxQ = std::max(maxQ, queued); }
+        }
+        const double targetMs = targetSec * 1000.0;
+        check(minQ / 44.1 > targetMs - 10.0 && maxQ / 44.1 < targetMs + 10.0,
+              "low-latency target " + std::to_string(int(targetMs)) + " ms held steady (" +
+                  std::to_string(int(minQ / 44.1)) + "-" + std::to_string(int(maxQ / 44.1)) + " ms)");
+    }
 }
 
 void testConfig() {
@@ -140,14 +153,15 @@ void testConfig() {
     c.apps = {"QQMusic.exe", "chrome.exe"};
     c.source = hp::Source::CableRecord;
     c.output = hp::Output::Both;
+    c.latency = hp::LatencyMode::UltraLow;
     c.volume = 42;
     c.autoReconnect = false;
     c.autoConnect = true;
     c.deviceId = "02:11:22:33:44:55";
     const auto r = hp::parseConfig(hp::serializeConfig(c));
     check(r.receiverName == c.receiverName && r.receiverIp == c.receiverIp && r.port == 7000 && r.apps == c.apps &&
-              r.source == c.source && r.output == c.output && r.volume == 42 && !r.autoReconnect && r.autoConnect &&
-              r.deviceId == c.deviceId,
+              r.source == c.source && r.output == c.output && r.latency == c.latency && r.volume == 42 &&
+              !r.autoReconnect && r.autoConnect && r.deviceId == c.deviceId,
           "settings round-trip");
 
     const auto legacy = hp::parseLegacyConfig(
@@ -184,6 +198,9 @@ void testGateAndRing() {
     check(gate.ready(1, true), "gate stays open until a real underflow");
     gate.underflow();
     check(!gate.ready(352, true), "gate re-primes after underflow");
+    gate.setPrebufferFrames(1764);
+    gate.reset();
+    check(!gate.ready(1763, true) && gate.ready(1764, true), "gate honors custom low-latency prebuffer threshold");
 
     fxchain::RingBuffer<int16_t> ring(1000);
     std::vector<int16_t> a(1024, 7), b(1024);

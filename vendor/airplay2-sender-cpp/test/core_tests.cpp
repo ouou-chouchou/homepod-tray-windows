@@ -1554,6 +1554,25 @@ void testV021Regressions() {
         CHECK(audioCount > 0, "pacer keeps sending audio packets past 5 days without uint64 overflow");
         r.sender->stop();
     }
+    {   // Custom low-latency mode sets AP2 stream SETUP latencyMin/Max and RTP timeline latency
+        Rig r;
+        r.sender->setPrebufferFrames(1764);
+        r.sender->setLatencyFrames(11025, 4410, 22050);
+        runAp2Handshake(r, FakeReceiver::Mode::Ap2Transient, RaopDeviceInfo::Auth::HapTransient);
+        REQUIRE(r.launchedOk && *r.launchedOk, "custom latency AP2 transient launched");
+        const auto& streamSetup = r.rx.requests[5];
+        auto root = airplay::bplist::decode(bytesOf(streamSetup.body));
+        REQUIRE(root && root->find("streams"), "stream SETUP decoded");
+        const auto& st = root->find("streams")->arr[0];
+        CHECK(st.find("latencyMin")->asInt() == 4410 && st.find("latencyMax")->asInt() == 22050,
+              "custom latencyMin/latencyMax written to AP2 stream SETUP");
+        auto dgs = r.io.takeUdp();
+        REQUIRE(!dgs.empty() && dgs[0].s == RaopUdp::Control, "initial sync sent");
+        const uint32_t playTs = be32(dgs[0].data, 4);
+        const uint32_t sendTs = be32(dgs[0].data, 16);
+        CHECK(uint32_t(sendTs - playTs) == 11025u, "SYNC packet uses custom 250 ms timeline latency");
+        r.sender->stop();
+    }
 }
 
 int main() {

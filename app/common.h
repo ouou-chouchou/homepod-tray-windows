@@ -7,7 +7,7 @@
 
 namespace hp {
 
-inline constexpr const char* kAppVersion = "0.2.1";
+inline constexpr const char* kAppVersion = "0.2.2";
 
 std::string utf8(std::wstring_view text);
 std::wstring wide(std::string_view text);

@@ -63,6 +63,17 @@ bool validPort(int p) { return p > 0 && p <= 65535; }
 
 bool sameApp(const std::string& a, const std::string& b) { return iequals(a, b); }
 
+LatencyPreset latencyPreset(LatencyMode mode) {
+    switch (mode) {
+    case LatencyMode::Low:      return {60,  500,  250, 1000};
+    case LatencyMode::UltraLow: return {40,  250,  100, 500};
+    case LatencyMode::VeryLow:  return {25,  150,  50,  300};
+    case LatencyMode::Minimum:  return {20,  100,  50,  200};
+    case LatencyMode::Standard:
+    default:                    return {200, 1500, 250, 2000};
+    }
+}
+
 bool containsApp(const std::vector<std::string>& apps, const std::string& exe) {
     return std::any_of(apps.begin(), apps.end(), [&](const std::string& a) { return sameApp(a, exe); });
 }
@@ -77,6 +88,7 @@ Config parseConfig(const std::string& text) {
         else if (key == "cable") c.cable = cableKeyword(value);
         else if (key == "source") { const int v = toInt(value, 0); if (v >= 0 && v <= 1) c.source = Source(v); }
         else if (key == "output") { const int v = toInt(value, 0); if (v >= 0 && v <= 2) c.output = Output(v); }
+        else if (key == "latency") { const int v = toInt(value, 0); if (v >= 0 && v < kLatencyModeCount) c.latency = LatencyMode(v); }
         else if (key == "volume") c.volume = std::clamp(toInt(value, 30), 0, 100);
         else if (key == "auto_reconnect") c.autoReconnect = value == "1";
         else if (key == "auto_connect") c.autoConnect = value == "1";
@@ -94,6 +106,7 @@ std::string serializeConfig(const Config& c) {
         << "cable=" << sanitizeLineValue(c.cable) << "\n"
         << "source=" << int(c.source) << "\n"
         << "output=" << int(c.output) << "\n"
+        << "latency=" << int(c.latency) << "\n"
         << "volume=" << c.volume << "\n"
         << "auto_reconnect=" << (c.autoReconnect ? 1 : 0) << "\n"
         << "auto_connect=" << (c.autoConnect ? 1 : 0) << "\n"

@@ -5,7 +5,10 @@
 #include "raop_loop.h"
 #include "raop_sender.h"
 #include <windows.h>
+#include <timeapi.h>
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <map>
 
 using Clock = std::chrono::steady_clock;
@@ -29,6 +32,32 @@ std::string computerName() {
         if (name[i] > 0x20 && name[i] < 0x7F) out += char(name[i]);
     return out;
 }
+
+int envInt(const char* name, int fallback) {
+    char value[32] = {};
+    if (!GetEnvironmentVariableA(name, value, sizeof(value))) return fallback;
+    char* end = nullptr;
+    const long v = std::strtol(value, &end, 10);
+    return end && end != value ? int(v) : fallback;
+}
+
+LatencyPreset effectiveLatency(LatencyMode mode) {
+    LatencyPreset p = latencyPreset(mode);
+    const int envLocal = envInt("HOMEPODTRAY_LOCAL_BUFFER_MS", -1);
+    if (envLocal > 0) p.localBufferMs = std::clamp(envLocal, 10, 500);
+    const int envProto = envInt("HOMEPODTRAY_PROTOCOL_LATENCY_MS", -1);
+    if (envProto > 0) {
+        p.protocolLatencyMs = std::clamp(envProto, 10, 2000);
+        p.protocolMinMs = std::min(p.protocolMinMs, p.protocolLatencyMs);
+        p.protocolMaxMs = std::max(p.protocolMaxMs, p.protocolLatencyMs);
+    }
+    return p;
+}
+
+struct HighResTimer {
+    HighResTimer() { timeBeginPeriod(1); }
+    ~HighResTimer() { timeEndPeriod(1); }
+};
 
 }  // namespace
 
@@ -165,9 +194,17 @@ EngineStatus Engine::status() const {
 void Engine::session(Config config) {
     const bool network = config.output != Output::LocalOnly;
     const bool local = config.output != Output::HomePodOnly;
+    const LatencyPreset latency = effectiveLatency(config.latency);
+    {
+        std::lock_guard lock(mutex_);
+        status_.localBufferMs = latency.localBufferMs;
+        status_.protocolLatencyMs = latency.protocolLatencyMs;
+    }
     logLine("session start: source=" + std::string(config.source == Source::Apps ? "apps" : "cable-record") +
             " output=" + std::to_string(int(config.output)) + " receiver=" + config.receiverIp + ":" +
-            std::to_string(config.port) + " cable=" + config.cable);
+            std::to_string(config.port) + " cable=" + config.cable +
+            " local_buf_ms=" + std::to_string(latency.localBufferMs) +
+            " proto_latency_ms=" + std::to_string(latency.protocolLatencyMs));
 
     PcmRing netRing(size_t(kWireRate * 2 * 1.2));   // ~1.5 s after power-of-two rounding
     PcmRing localRing(size_t(kWireRate * 2 * 0.6));
@@ -180,12 +217,12 @@ void Engine::session(Config config) {
         local_ = localOut.get();
     }
     capture.setNetworkEnabled(network);
-    capture.start(config.source, config.cable);
+    capture.start(config.source, config.cable, double(latency.localBufferMs) / 1000.0);
     if (localOut) localOut->start();
     std::thread monitorThread([this, config, &capture] { monitor(config, &capture); });
 
     if (network) {
-        this->network(config, netRing, capture);
+        this->network(config, latency, netRing, capture);
     } else {
         while (waitFor(500ms)) {
             const bool flowing = capture.flowing();
@@ -216,12 +253,17 @@ void Engine::session(Config config) {
     logLine("session end");
 }
 
-void Engine::network(const Config& config, PcmRing& ring, Capture& capture) {
+void Engine::network(const Config& config, const LatencyPreset& latency, PcmRing& ring, Capture& capture) {
+    HighResTimer highResTimer;   // keep WSAPoll / 8 ms pacer accurate even on an idle Windows system
     int attempt = 0;
     int reconnects = 0;
     const std::string receiverLabel = config.receiverName.empty() ? std::string("HomePod") : config.receiverName;
     std::string identityName = "HomePodTray";
     if (const auto pc = computerName(); !pc.empty()) identityName += " (" + pc + ")";
+    const size_t prebufferFrames = size_t(std::llround(kWireRate * double(latency.localBufferMs) / 1000.0));
+    const uint32_t protoFrames = uint32_t(std::llround(kWireRate * double(latency.protocolLatencyMs) / 1000.0));
+    const uint32_t protoMinFrames = uint32_t(std::llround(kWireRate * double(latency.protocolMinMs) / 1000.0));
+    const uint32_t protoMaxFrames = uint32_t(std::llround(kWireRate * double(latency.protocolMaxMs) / 1000.0));
 
     while (!stop_) {
         // Never start a session with stale audio from before a disconnect.
@@ -261,6 +303,8 @@ void Engine::network(const Config& config, PcmRing& ring, Capture& capture) {
         sender.setCaptureActive(false);
         sender.setAuth(fxchain::RaopDeviceInfo::Auth::HapTransient, true, "", "", "");
         sender.setIdentity({identityName, config.deviceId, "iPhone14,3"});
+        sender.setPrebufferFrames(prebufferFrames);
+        sender.setLatencyFrames(protoFrames, protoMinFrames, protoMaxFrames);
         sender.setFeedbackTimeout(kFeedbackTimeout);
         sender.setStrictEventChannel(true);
         sender.start(config.receiverIp, config.port, receiverLabel);

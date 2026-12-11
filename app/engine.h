@@ -25,6 +25,8 @@ struct EngineStatus {
     enum class State { Idle, Connecting, Waiting, Streaming, Reconnecting, Error };
     State state = State::Idle;
     Output output = Output::HomePodOnly;   // active session's output mode
+    int localBufferMs = 200;               // active session's local ring target
+    int protocolLatencyMs = 1500;          // active session's AirPlay timeline latency
     std::string headline = "未连接";
     std::string detail;
     std::vector<std::string> warnings;
@@ -55,7 +57,7 @@ public:
 
 private:
     void session(Config config);
-    void network(const Config& config, PcmRing& ring, Capture& capture);
+    void network(const Config& config, const LatencyPreset& latency, PcmRing& ring, Capture& capture);
     void monitor(Config config, Capture* capture);
     bool waitFor(std::chrono::milliseconds duration);   // false when stopping
     void publish(EngineStatus::State state, const std::string& headline, const std::string& detail);
