@@ -409,6 +409,12 @@ void RaopSender::onPinTimeout_() {
 
 void RaopSender::onFeedbackTimer_() {
     if (state_ != State::Streaming) return;
+    if (feedbackTimeout_.count() > 0 && unansweredFeedback_ > 0 &&
+        lastControlReply_ != Clock::time_point{} &&
+        (now_() - lastControlReply_) >= feedbackTimeout_) {
+        fail_("Keep-alive timeout: device not responding to /feedback");
+        return;
+    }
     if (airplay2_) {
         // #90/#109, AP2 keep-alive: a post-RECORD Apple TV closes the
         // session after ~30 s without a VALID feedback request. The control
@@ -426,11 +432,19 @@ void RaopSender::onFeedbackTimer_() {
         req += "Client-Instance: " + dacpId_ + "\r\n";
         req += "Content-Length: 0\r\n\r\n";
         pendingMethods_.push_back("FEEDBACK");
-        pendingIsHttp_.push_back(false);   // ignored by handleResponse_
+        pendingIsHttp_.push_back(false);   // counted by handleResponse_
+        ++unansweredFeedback_;
         writeRtsp_(req);
     } else {
+        ++unansweredFeedback_;
         sendRequest_("POST", "/feedback", {}, {});
     }
+}
+
+int64_t RaopSender::lastControlReplyAgeMs() const {
+    if (state_ != State::Streaming || lastControlReply_ == Clock::time_point{}) return -1;
+    const auto diff = now_() - lastControlReply_;
+    return diff.count() > 0 ? std::chrono::duration_cast<std::chrono::milliseconds>(diff).count() : 0;
 }
 
 // -- session lifecycle ----------------------------------------------
@@ -480,6 +494,9 @@ void RaopSender::start(const std::string& host, uint16_t port, const std::string
     ap2_.reset();
     pairStage_       = PairStage::None;   // never carry a stale stage in
     waitingForPin_   = false;
+    waitingForEventConnect_ = false;
+    lastControlReply_ = Clock::time_point{};
+    unansweredFeedback_ = 0;
     triedTransientAfterPin403_ = false;
     pendingIsHttp_.clear();
     digestRealm_.clear();
@@ -563,8 +580,13 @@ void RaopSender::fail_(const std::string& why) {
 
 void RaopSender::onTcpConnected(RaopTcp ch, const RaopEndpoint& local, const RaopEndpoint& peer) {
     if (ch == RaopTcp::Event) {
-        if (state_ != State::Idle)
+        if (state_ != State::Idle) {
             info_("Cast: AirPlay 2 event channel open ({}:{})", peer.ip, peer.port);
+            if (waitingForEventConnect_) {
+                waitingForEventConnect_ = false;
+                sendAp2Record_();
+            }
+        }
         return;
     }
     if (state_ != State::Connecting) return;
@@ -581,8 +603,13 @@ void RaopSender::onTcpConnectFailed(RaopTcp ch, const std::string& reason) {
     if (ch == RaopTcp::Event) {
         // Surface an event-channel failure instead of silently ignoring it
         // (a receiver that drops the event channel usually tears down).
-        if (state_ == State::Streaming || state_ == State::Handshake)
+        if (state_ == State::Streaming || state_ == State::Handshake) {
             warn_("Cast: AirPlay 2 event channel error: {}", reason);
+            if (strictEventChannel_ || waitingForEventConnect_) {
+                waitingForEventConnect_ = false;
+                fail_("AirPlay 2 event channel connect failed: " + (reason.empty() ? std::string("socket error") : reason));
+            }
+        }
         return;
     }
     if (state_ != State::Idle)
@@ -596,9 +623,17 @@ void RaopSender::onTcpData(RaopTcp ch, std::span<const uint8_t> bytes) {
 
 void RaopSender::onTcpClosed(RaopTcp ch, const std::string& reason) {
     if (ch == RaopTcp::Event) {
-        if (state_ == State::Streaming || state_ == State::Handshake)
+        if (state_ == State::Streaming || state_ == State::Handshake) {
             warn_("Cast: AirPlay 2 event channel closed{}",
                   reason.empty() ? std::string() : ", " + reason);
+            // Fail on socket errors or during event-channel handshake; leave a
+            // clean streaming-time FIN alone so a simultaneous Control FIN from
+            // a device takeover isn't misclassified as a network drop.
+            if (waitingForEventConnect_ || (strictEventChannel_ && !reason.empty())) {
+                waitingForEventConnect_ = false;
+                fail_("AirPlay 2 event channel closed" + (reason.empty() ? std::string() : ": " + reason));
+            }
+        }
         return;
     }
     rtspConnected_ = false;
@@ -817,10 +852,15 @@ void RaopSender::onEventReadyRead_(std::span<const uint8_t> bytes) {
         if (!dec) {
             warn_("Cast: AirPlay 2 event-channel decrypt failed, dropping");
             eventEncBuf_.clear();
+            if (strictEventChannel_) fail_("AirPlay 2 event channel decryption failed");
             return;
         }
         eventPlainBuf_.append(reinterpret_cast<const char*>(dec->data()), dec->size());
         eventEncBuf_.erase(0, need);
+        if (eventPlainBuf_.size() > 4 * 1024 * 1024) {
+            fail_("Oversized AirPlay 2 event request");
+            return;
+        }
     }
     // Answer each complete RTSP request with an encrypted 200 OK.
     for (;;) {
@@ -839,6 +879,12 @@ void RaopSender::onEventReadyRead_(std::span<const uint8_t> bytes) {
         }
         const size_t total = headEnd + 4 + size_t(contentLen > 0 ? contentLen : 0);
         if (eventPlainBuf_.size() < total) break;   // body still arriving
+        ++audioStats_.eventRequests;
+        {   // HomePodTray diag: which request did the receiver push?
+            const size_t eol = eventPlainBuf_.find("\r\n");
+            info_("Cast: AirPlay 2 event request '{}' ({} body byte(s))",
+                  eventPlainBuf_.substr(0, std::min<size_t>(eol, 80)), contentLen);
+        }
         eventPlainBuf_.erase(0, total);
         // Encrypted 200 OK, owntone's respond() sends a BARE 200 (just Server),
         // no Content-Length/Audio-Latency (those can corrupt the receiver's
@@ -872,8 +918,6 @@ void RaopSender::onRtspReadyRead_(std::span<const uint8_t> bytes) {
     } else {
         // AP2 encrypted control channel (#90), decrypt whole frames
         // [2-byte LE len][cipher][16-byte tag] into the plaintext rxBuf_.
-        if (!bytes.empty())   // #150 diag, does the receiver reply at all?
-            info_("Cast: AirPlay 2 control rx +{} enc byte(s)", bytes.size());
         rtspEncBuf_.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
         while (rtspEncBuf_.size() >= 2) {
             const int len = static_cast<unsigned char>(rtspEncBuf_[0])
@@ -946,6 +990,7 @@ void RaopSender::onRtspReadyRead_(std::span<const uint8_t> bytes) {
         pendingMethods_.pop_front();
         bool replyIsHttp = false;
         if (!pendingIsHttp_.empty()) { replyIsHttp = pendingIsHttp_.front(); pendingIsHttp_.pop_front(); }
+        lastControlReply_ = now_();
 
         // v0.66.x Phase 2/3, route HTTP-mode replies (pairing / AP2
         // plists) to the pairing dispatcher; everything else is RTSP.
@@ -966,7 +1011,9 @@ void RaopSender::handleResponse_(const std::string& method, int code, const Head
         return;
     }
     if (method == "POST") {   // /feedback keep-alive probe (AP1)
+        if (unansweredFeedback_ > 0) --unansweredFeedback_;
         if (code == 200) {
+            ++audioStats_.feedbackReplies;
             if (!feedbackTimer_.active) arm_(feedbackTimer_);
         } else {
             disarm_(feedbackTimer_);
@@ -974,7 +1021,11 @@ void RaopSender::handleResponse_(const std::string& method, int code, const Head
         }
         return;
     }
-    if (method == "FEEDBACK") return;   // AP2 keep-alive, reply ignored
+    if (method == "FEEDBACK") {
+        if (unansweredFeedback_ > 0) --unansweredFeedback_;
+        ++audioStats_.feedbackReplies;
+        return;
+    }
     if (method == "TEARDOWN") return;
 
     // v0.66.x, RTSP digest auth for pw=true receivers (RFC 2617 MD5).
@@ -1132,6 +1183,8 @@ void RaopSender::startStreaming_() {
     framesSent_ = 0;
     firstAudio_ = true;
     clockStart_ = now_();
+    lastControlReply_ = clockStart_;
+    unansweredFeedback_ = 0;
     sendSyncPacket_(true);   // first sync carries the marker bit
     arm_(syncTimer_);
     // #90, RECORD already ran between session + stream SETUP (owntone order),
@@ -1821,6 +1874,11 @@ void RaopSender::handleAp2SetupSession_(const std::string& body) {
         io_.tcpClose(RaopTcp::Event, false);
         io_.tcpConnect(RaopTcp::Event, hostIp_, ap2_->eventPort);
         info_("Cast: AirPlay 2 opening event channel -> {}:{}", host_, ap2_->eventPort);
+        if (strictEventChannel_) {
+            waitingForEventConnect_ = true;
+            arm_(timeout_);
+            return;
+        }
     }
     sendAp2Record_();
 }
@@ -1944,9 +2002,12 @@ void RaopSender::onPacerTick_() {
     // 44100/s (pyatv paces identically off monotonic time). A GUI
     // stall is repaid in bursts, capped so we never flood the LAN,
     // the receiver buffers ~2 s, so a capped catch-up is inaudible.
-    const uint64_t elapsedNs = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        now_() - clockStart_).count());
-    const uint64_t target = elapsedNs * kRaopRate / 1000000000ULL;
+    const auto diff = now_() - clockStart_;
+    const uint64_t elapsedNs = diff.count() > 0
+        ? uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(diff).count())
+        : 0ULL;
+    const uint64_t target = (elapsedNs / 1000000000ULL) * kRaopRate
+                          + (elapsedNs % 1000000000ULL) * kRaopRate / 1000000000ULL;
     int sentThisTick = 0;
     while (framesSent_ + kFramesPerPacket <= target
            && sentThisTick < kMaxPacketsPerTick) {
@@ -2046,13 +2107,22 @@ size_t RaopSender::fillFrames_(int16_t* dst, size_t want) {
         // (player paused / ring priming, the timeline must keep
         // running or the receiver declares the stream dead).
         const size_t availFrames = ring_->availableRead() / kChannels;
-        const bool playbackPrimed = !captureGateEnabled_ || playbackGate_.ready(availFrames, captureActive_);
-        if (!captureActive_) {
+        const bool wasPlaying = !captureGateEnabled_ ||
+            playbackGate_.state() == PlaybackGate::State::Playing;
+        // When an active stream pauses, smoothly drain the remaining buffered
+        // tail instead of chopping off the last ~200 ms; discard unplayed
+        // samples only if we were never playing (still priming or idle).
+        const bool drainingTail = captureGateEnabled_ && !captureActive_ && wasPlaying && availFrames > 0;
+        const bool playbackPrimed = !captureGateEnabled_ || drainingTail ||
+            playbackGate_.ready(availFrames, captureActive_);
+        if (!captureActive_ && !drainingTail) {
             // Idle is deliberately different from active audio starvation.
             ++audioStats_.idlePackets;
-            std::vector<int16_t> stale(availFrames * kChannels);
-            if (!stale.empty()) ring_->tryPop(stale);
-        } else if (!playbackPrimed) {
+            if (availFrames > 0) {
+                std::vector<int16_t> stale(availFrames * kChannels);
+                ring_->tryPop(stale);
+            }
+        } else if (captureActive_ && !playbackPrimed) {
             ++audioStats_.primingPackets;
         }
         const size_t take = playbackPrimed ? std::min(availFrames, want) : 0;
@@ -2078,7 +2148,11 @@ size_t RaopSender::fillFrames_(int16_t* dst, size_t want) {
                 ++audioStats_.activeUnderflows;
                 audioStats_.activePaddedFrames += want-take;
             }
-            playbackGate_.underflow();
+            if (captureActive_) {
+                playbackGate_.underflow();
+            } else {
+                playbackGate_.ready(0, false);   // cleanly enter Idle after tail finishes
+            }
             fadeIn_ = true;
         }
         lastSample_[0] = dst[(want-1)*2];
@@ -2177,6 +2251,7 @@ void RaopSender::onControlDatagram_(std::span<const uint8_t> dg, const RaopEndpo
 
 void RaopSender::onTimingDatagram_(std::span<const uint8_t> dg, const RaopEndpoint& from) {
     if (dg.size() < 32) return;   // TimingPacket is 32 bytes
+    ++audioStats_.timingRequests;
     // pyatv TimingServer.datagram_received: echo the request's
     // sendtime as our reftime; receive + send time = NTP "now"
     // (one wall-clock read is plenty at this precision).

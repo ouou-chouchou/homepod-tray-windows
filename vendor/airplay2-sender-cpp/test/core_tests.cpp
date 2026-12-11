@@ -1480,7 +1480,80 @@ void testLiveCaptureGate() {
     CHECK(r.ring.availableRead()==2 && r.sender->audioStats().activeUnderflows==1,"short recovery audio is retained rather than repeatedly starved");
     r.sender->setCaptureActive(false);r.advance(8);r.io.takeUdp();
     CHECK(r.ring.availableRead()==0 && r.sender->audioStats().idlePackets==1 && r.sender->audioStats().activeUnderflows==1,"pause discards stale samples and counts idle separately");
+
+    // Smooth tail drain: when pausing from active Playing state, drain remaining frames cleanly without underflow.
+    std::vector<int16_t> fullBuf((8820 + 500) * 2, 1200);
+    r.sender->setCaptureActive(true);
+    REQUIRE(r.ring.tryPush(fullBuf), "push 200ms+500 frames");
+    r.advance(8); r.io.takeUdp();
+    CHECK(r.sender->playbackPrimed(), "playing before pause");
+    r.sender->setCaptureActive(false);
+    // Drain all remaining frames (8820 + 500 - 352 = 8968 frames -> 26 packets of 352)
+    for (int i = 0; i < 27; ++i) { r.advance(8); r.io.takeUdp(); }
+    CHECK(r.ring.availableRead() == 0 && !r.sender->playbackPrimed() && r.sender->audioStats().activeUnderflows == 1,
+          "pause from Playing smoothly drains tail without false underflow");
     r.sender->stop();
+}
+
+void testV021Regressions() {
+    g_test = "v0.2.1: feedback watchdog, strict event channel, 5+ day pacer no overflow";
+    {   // Feedback watchdog triggers when receiver stops replying to POST /feedback
+        Rig r;
+        r.sender->setFeedbackTimeout(std::chrono::milliseconds(6000));
+        runAp2Handshake(r, FakeReceiver::Mode::Ap2Transient, RaopDeviceInfo::Auth::HapTransient);
+        REQUIRE(r.launchedOk && *r.launchedOk, "ap2 transient launched for watchdog test");
+        r.io.takeTcp(RaopTcp::Control);
+        r.io.takeUdp();
+        // Reply to first feedback at 2 s -> stays alive
+        r.advance(2100);
+        r.io.takeTcp(RaopTcp::Control);
+        r.sender->onTcpData(RaopTcp::Control, spanOf(encryptFrames(r.rx.ctrlOut, r.rx.ctrlOutCtr,
+                                                                   "RTSP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")));
+        CHECK(r.sender->active() && r.sender->audioStats().feedbackReplies == 1, "feedback reply counted");
+        // Stop replying -> watchdog triggers after 6 s
+        r.advance(2000); r.io.takeTcp(RaopTcp::Control);
+        r.advance(2000); r.io.takeTcp(RaopTcp::Control);
+        r.advance(2000); r.io.takeTcp(RaopTcp::Control);
+        CHECK(!r.sender->active() && r.closedCount == 1 && r.logHas("Keep-alive timeout"),
+              "unanswered /feedback triggers keep-alive timeout");
+    }
+    {   // Strict event channel waits for Event TCP connect before sending RECORD
+        Rig r;
+        r.sender->setStrictEventChannel(true);
+        r.rx.mode = FakeReceiver::Mode::Ap2Transient;
+        r.sender->setAuth(RaopDeviceInfo::Auth::HapTransient, true, "hp-1", "", "");
+        r.sender->start(r.peerIp, 7000, "HomePod");
+        r.connectControl();
+        r.exchange();
+        REQUIRE(r.io.connects.size() == 2 && r.io.connects[1].ch == RaopTcp::Event, "event channel connect requested");
+        CHECK(r.rx.count("RECORD") == 0, "RECORD waits for event channel connect in strict mode");
+        r.sender->onTcpConnected(RaopTcp::Event, {r.localIp, 50001}, {r.peerIp, 7001});
+        r.exchange();
+        CHECK(r.launchedOk && *r.launchedOk && r.rx.count("RECORD") == 1, "event connect releases RECORD and launches");
+        // Clean event FIN does NOT falsely trigger network error while streaming
+        r.sender->onTcpClosed(RaopTcp::Event, "");
+        CHECK(r.sender->active(), "clean event FIN leaves takeover classification to control channel");
+        // Real event socket error DOES fail the session
+        r.sender->onTcpClosed(RaopTcp::Event, "winsock error 10054");
+        CHECK(!r.sender->active(), "event socket error fails session in strict mode");
+    }
+    {   // Pacer must not overflow uint64_t after 5+ days of continuous streaming
+        Rig r;
+        r.sender->setAuth(RaopDeviceInfo::Auth::None, false, "box", "", "");
+        r.sender->start(r.peerIp, 5000, "FakeBox");
+        r.connectControl();
+        r.exchange();
+        REQUIRE(r.launchedOk && *r.launchedOk, "session launched for 6-day pacer check");
+        r.io.takeUdp();
+        // Jump monotonic clock by 6 days (past the old 4.84-day uint64_t overflow at 2^64/44100 ns)
+        r.now += std::chrono::hours(24 * 6);
+        r.sender->tick();
+        auto dgs = r.io.takeUdp();
+        int audioCount = 0;
+        for (const auto& d : dgs) if (d.s == RaopUdp::Audio) ++audioCount;
+        CHECK(audioCount > 0, "pacer keeps sending audio packets past 5 days without uint64 overflow");
+        r.sender->stop();
+    }
 }
 
 int main() {
@@ -1495,6 +1568,7 @@ int main() {
     testIdentityAndDigest();
     testResampler();
     testLiveCaptureGate();
+    testV021Regressions();
     std::printf("%s: %d/%d checks passed\n", g_failures == 0 ? "ALL PASS" : "FAILURES",
                 g_checks - g_failures, g_checks);
     return g_failures == 0 ? 0 : 1;

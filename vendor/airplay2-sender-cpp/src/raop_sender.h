@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Modified for HomePodTray: Live capture gating and diagnostic API additions.
+// Modified for HomePodTray: live capture gating, playback gate and diagnostic counters.
 #pragma once
 //
 // raop_sender.h -- the airplay sender state machine. this IS the recipe.
@@ -41,7 +41,7 @@
 #include "raop_auth.h"
 #include "raop_io.h"
 #include "raop_log.h"
-#include "policy.h"
+#include "playback_gate.h"
 
 #include <chrono>
 #include <cstdint>
@@ -114,9 +114,18 @@ public:
         uint64_t primingPackets = 0;
         uint64_t retransmitRequests = 0;
         uint64_t retransmitMissed = 0;
+        uint64_t timingRequests = 0;   // NTP timing requests received from the receiver
+        uint64_t eventRequests = 0;    // requests the receiver pushed on the AP2 event channel
+        uint64_t feedbackReplies = 0;  // /feedback keep-alive replies received
     };
     AudioStats audioStats() const { return audioStats_; }
-    bool playbackPrimed() const { return playbackGate_.state() == homepod::PlaybackGate::State::Playing; }
+    bool playbackPrimed() const { return playbackGate_.state() == fxchain::PlaybackGate::State::Playing; }
+    // Milliseconds since the last control-channel response while streaming (-1 before streaming).
+    int64_t lastControlReplyAgeMs() const;
+    // Fail the session if no control response arrives within `timeout` while /feedback is pending (0 = disabled).
+    void setFeedbackTimeout(std::chrono::milliseconds timeout) { feedbackTimeout_ = timeout; }
+    // Wait for AP2 event channel before RECORD and treat event-channel drops/decrypt errors as fatal.
+    void setStrictEventChannel(bool strict) { strictEventChannel_ = strict; }
 
     // Sample rate of the PCM in the ring (engine device rate). 44100
     // passes through; anything else is linear-resampled to 44100.
@@ -307,6 +316,11 @@ private:
     std::function<Clock::time_point()> clock_;
     RaopIdentity identity_;
     bool         strictAuth_ = false;
+    bool         strictEventChannel_ = false;
+    bool         waitingForEventConnect_ = false;
+    std::chrono::milliseconds feedbackTimeout_{0};
+    Clock::time_point lastControlReply_{};
+    uint32_t     unansweredFeedback_ = 0;
 
     // -- RTSP session -------------------------------------------------
     bool        rtspConnected_ = false;  // the control socket is up
@@ -362,7 +376,7 @@ private:
     bool     firstAudio_ = true; // marker bit on the first audio packet
     bool captureActive_ = true;
     bool captureGateEnabled_ = false;
-    homepod::PlaybackGate playbackGate_;
+    PlaybackGate playbackGate_;
     bool fadeIn_ = true;
     int16_t lastSample_[2]{};
     AudioStats audioStats_{};

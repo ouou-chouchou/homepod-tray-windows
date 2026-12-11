@@ -16,3 +16,5 @@ CMakeCache.txt
 *.pdb
 settings.txt
 settings.tmp
+
+/third_party/mbedtls/

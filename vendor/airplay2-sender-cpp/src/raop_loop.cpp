@@ -27,6 +27,7 @@
   #endif
   #include <winsock2.h>
   #include <ws2tcpip.h>
+  #include <mstcpip.h>
 #else
   #include <arpa/inet.h>
   #include <errno.h>
@@ -243,6 +244,15 @@ void RaopLoop::tcpConnect(RaopTcp ch, const std::string& host, uint16_t port) {
     disableSigpipe(fd);
     int one = 1;
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+    ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&one), sizeof(one));
+#ifdef _WIN32
+    tcp_keepalive ka{};
+    ka.onoff = 1;
+    ka.keepalivetime = 15000;      // probe after 15 s idle (detects half-open event/control links)
+    ka.keepaliveinterval = 3000;   // retry every 3 s
+    DWORD ignored = 0;
+    ::WSAIoctl(fd, SIO_KEEPALIVE_VALS, &ka, sizeof(ka), nullptr, 0, &ignored, nullptr, nullptr);
+#endif
 
     // non-blocking connect: 0 (loopback can complete at once) or
     // in-progress are both "connecting"; pump() confirms via POLLOUT +
@@ -478,7 +488,15 @@ void RaopLoop::pump(RaopSender& sender, std::chrono::milliseconds maxWait) {
 
         // connected
         if (re & (POLLERR | POLLNVAL)) {
-            const int err = socketError(s.fd);
+            int err = socketError(s.fd);
+#ifdef _WIN32
+            // On Windows, WSAPoll reports POLLERR for TCP RST while SO_ERROR is often 0;
+            // peeking with recv() surfaces the real Winsock code (e.g. WSAECONNRESET).
+            if (err == 0 && !(re & POLLNVAL)) {
+                char probe = 0;
+                if (::recv(s.fd, &probe, 1, MSG_PEEK) < 0) err = lastError();
+            }
+#endif
             const std::string why = err ? errorText(err) : std::string("socket error");
             d.closeTcp(s);
             sender.onTcpClosed(ch, why);

@@ -1,3 +1,34 @@
+#include <winver.h>
 #include "resources.h"
+
 IDI_HOMEPOD ICON "../assets/homepod-anime.ico"
 IDI_HOMEPOD_WARNING ICON "../assets/homepod-anime-warning.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 0,2,1,0
+ PRODUCTVERSION 0,2,1,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "HomePodTray"
+            VALUE "FileDescription", "HomePod 投射"
+            VALUE "FileVersion", "0.2.1"
+            VALUE "InternalName", "HomePodTray"
+            VALUE "LegalCopyright", "Apache-2.0"
+            VALUE "OriginalFilename", "HomePodTray.exe"
+            VALUE "ProductName", "HomePodTray"
+            VALUE "ProductVersion", "0.2.1"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

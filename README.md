@@ -1,86 +1,65 @@
-# HomePodTray
+# HomePodTray v0.2.1
 
-Windows 中文窗口与托盘应用，将勾选应用的音频通过局域网 AirPlay 投射到 HomePod。QQ 音乐只是可选播放器之一，也可选择其他播放应用。
+在 Windows 上把指定应用（例如 QQ 音乐）的声音通过 AirPlay 2 投射到 HomePod / HomePod mini。
 
-![项目图标](assets/homepod-anime-preview.png)
+这是基于 v0.1.0 重新构建的版本，重写了音频采集、时钟同步、会话管理和界面；AirPlay 2 协议部分基于内置的 `airplay2-sender-cpp` 并持续完善诊断与稳定性。改动记录见 [docs/v0.2.1-改动说明.md](docs/v0.2.1-改动说明.md) 与 [docs/v0.2.0-改动说明.md](docs/v0.2.0-改动说明.md)。
 
-本项目独立开发，与 Apple、QQ 音乐、VB-Audio 没有官方关联。HomePod、AirPlay 等商标属于各自权利人。0.1.1 为实验版本：修复了默认系统定时器下引擎主循环跑不满实时速率、导致连接约 3 秒后断开的问题；最终安装包已在当前 Windows 环境完成安装、授权、启动、播放和卸载验收，长期稳定性、不同网络和设备兼容性仍需持续测试。
+## 使用前准备
 
-## 安装与首次使用
+1. Windows 11（“只投勾选的应用”需要 Windows 10 build 20348 以上；更老的系统请用“虚拟声卡录音端”来源）。
+2. HomePod 已用 iPhone 设置好，并与电脑在同一局域网。
+   “家庭”App → 家庭设置 → 扬声器与电视 → 允许访问：选“所有人”或“同一网络上的任何人”（本程序不支持 PIN 配对）。
+3. 推荐安装 [VB-Cable](https://vb-audio.com/Cable/)，然后在 Windows“设置 → 声音 → 音量合成器”中把要投射的应用（如 QQ 音乐）的输出设备改成 **CABLE Input**。
+   这样电脑扬声器不会同时出声，其它程序照常使用扬声器。不装 VB-Cable 也能投射，只是电脑会同时出声。
 
-支持 Windows 11 x64；按进程采集 API 要求 Windows build 20348 及以上，普通 Windows 10 22H2 build 19045 不支持该模式。Windows 10 用户请升级到支持的系统；虚拟声卡端点诊断模式未作为 Windows 10 完整兼容承诺。
+## 使用
 
-从 [GitHub Releases](https://github.com/ouou-chouchou/homepod-tray-windows/releases) 下载 [HomePodTray-0.1.1-Windows-x64.zip](https://github.com/ouou-chouchou/homepod-tray-windows/releases/download/v0.1.1/HomePodTray-0.1.1-Windows-x64.zip)，并可下载 [SHA-256 校验文件](https://github.com/ouou-chouchou/homepod-tray-windows/releases/download/v0.1.1/HomePodTray-0.1.1-Windows-x64.zip.sha256)。本机安装与首次使用验收记录见 [验证记录](VALIDATION.md)。
+1. 运行 `HomePodTray.exe`，程序启动时会自动搜索局域网里的 HomePod。
+2. 在“HomePod”下拉框选择设备（搜索不到时可直接填 IP）。
+3. “音频来源”：
+   - **只投勾选的应用（推荐）**：在列表中勾选应用。勾选变化会实时生效，不需要重连。
+   - **虚拟声卡录音端**：投射所有输出到 CABLE Input 的声音，适合 Windows 10 或按应用采集不可用的情况。
+4. 点“连接”。关闭窗口会缩到托盘继续运行，右键托盘图标可以断开或退出。
 
-解压完整 ZIP 后：
+其它选项：
 
-1. 运行 `01-HomePodTray-Setup.exe`，安装至当前用户的稳定程序目录。
-2. 打开包内 VB-Cable 官方链接，自行下载、解压官方完整驱动包，以管理员身份运行其中的 x64 安装程序，再重启电脑。详细步骤见 [VB-Cable 安装说明](docs/INSTALL-VBCABLE.md)。
-3. 用 iPhone/iPad 初始化 HomePod，确保电脑与 HomePod 在同一个局域网。
-4. 在 Windows 音量混合器把需要投射的播放器输出设为 `CABLE Input`，保留其他应用的默认物理输出。
-5. 启动 HomePodTray，搜索或填写 HomePod IPv4 地址（`<HomePod-IP>`），选择虚拟声卡、勾选播放应用。
-6. 选择“仅 HomePod”，点击“应用设置”和“连接”，再开始播放音乐。
+- **断线自动重连**（默认开）：遇到网络中断会按 2/3/5/10/20/30 秒间隔最多重试 6 次。
+  HomePod 主动结束投射（通常是被手机接管）时不会重连，不会和手机抢。
+- **程序启动后自动连接**、**登录 Windows 后启动（托盘）**：按需勾选。
+- **HomePod + 电脑默认输出**：同时在电脑上播放。HomePod 有约 2 秒固有延迟，两边不同步属于正常现象。
 
-VB-Cable Pack45 起会在设备列表里同时暴露 `CABLE Input` 和 `CABLE In 16 Ch`（16 声道端点）。本程序只接受单/双声道采集，请始终选择 `CABLE Input`；误选 16 声道端点会在启动采集时报 `initialize capture (44100/48000 PCM required)`。若该端点显示为系统默认名“扬声器”，可在 Windows“设置 → 系统 → 声音 → 所有声音设备”里重命名为 `CABLE Input`。
+## 诊断
 
-安装器可选请求管理员权限创建防火墙规则，拒绝也能完成安装。软件未做数字签名，Windows 可能显示未知发布者提示。卸载可从 Windows“已安装的应用”操作；保留用户音频设置和配置日志，VB-Cable 独立管理。
+- “打开日志”：`%LOCALAPPDATA%\HomePodTray-v0.2\HomePodTray.log`，每 10 秒记录一次缓冲、时钟补偿、欠载、重传等统计。
+- `HomePodTray.exe --selftest`：只读自检，不连接 HomePod。内容包括列出音频设备和会话、搜索 HomePod、两种采集方式各采 8 秒，
+  以及向 CABLE 发送一段听不见的 1 kHz 测试音并采集回来核对电平和频率。结果写入 `selftest.txt` 并自动打开。
+- `HomePodTray.exe --session-test 600 [--cable]`：无界面地连接 HomePod 跑指定秒数，状态写入日志（开发测试用）。
 
-以上安装行为已在当前 Windows 环境完成实机验收，包括桌面和开始菜单快捷方式、已安装应用卸载入口、管理员授权接受与拒绝、首次启动、连接播放、断开重连和卸载清理。VB-Cable 未由本项目安装或卸载。
+设置和日志保存在 `%LOCALAPPDATA%\HomePodTray-v0.2\`，与旧版本互不影响。首次运行会自动导入 v0.1.x 的设置。
 
-## 功能
+## 编译
 
-- 默认只捕获勾选应用；空选等待，不自动切换全系统声音。
-- 三种播放目标：仅 HomePod、HomePod + 电脑默认输出、仅电脑默认输出。所有目标以所选播放器已路由到 CABLE 为前提。
-- HomePod 音量 0–100，实时调节，不重连；调整设备、应用或采集模式后点“应用设置”会重建链路。
-- 手动连接/断开和重置音频链路；没有自动抢连。手机/iPad 接管前先断开。
-- 关闭窗口隐藏至托盘，托盘菜单可以退出；可按需启用开机启动。
-- 端点诊断模式捕获所有路由到虚拟声卡的音频，此时应用勾选名单不生效。
-- 不更改系统默认设备、其他应用路由、EQ、响度均衡或驱动采样率。
+需要 Visual Studio 2022 或 Build Tools（“使用 C++ 的桌面开发”）。在本目录运行：
 
-配置与日志存放在 `%LOCALAPPDATA%/HomePodTray-Rebuild/`。日志可能含接收器地址，分享前应自行检查。公开源码与发布包不含个人配置或日志。普通终端命令不会影响投射；避免多个发送器同时连接同一 HomePod。
-
-## 防火墙
-
-HomePod 需要向发送端返回 timing/control UDP。配对成功但 stream SETUP 超时时，检查实际运行程序的入站规则。
-
-安装器可创建仅匹配已安装 `HomePodTray.exe` 的 UDP 入站规则，远端限制为 `LocalSubnet`。该范围包括本地子网其他主机；它不会关闭防火墙或允许其他程序。卸载会请求管理员权限移除本安装器创建的规则；拒绝时残留规则需手动清理。源码编译版本需自行为其实际路径配置规则。
-
-## 构建与测试
-
-需要 Visual Studio 2022 C++ Build Tools、Windows SDK、CMake 3.20+、Git。Release 使用静态 MSVC runtime；Mbed TLS 固定提交由 CMake 从 GitHub 获取，没有云端服务或 API key 依赖。
-
-```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --config Release --parallel 8 --target HomePodTray raop_core_tests raop_loop_tests audio_policy_tests
-ctest --test-dir build -C Release --output-on-failure
+```
+build.cmd
 ```
 
-产物为 `build/Release/HomePodTray.exe`。测试使用假接收器与本机回环，不连接真实 HomePod，不播放测试音。
+这会完成 Release 编译并运行全部测试，产物为 `build\HomePodTray.exe`（单文件，静态链接运行库）。
+`third_party\mbedtls` 是 vendored 协议库固定使用的 Mbed TLS v3.6.0 源码，用于离线编译。
 
-## 复现发布包
+## 目录
 
-构建并测试成功后运行：
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging/build-release.ps1
+```
+app/        应用代码（界面、采集、引擎、发现、配置、DSP）
+vendor/     airplay2-sender-cpp（AirPlay 2 发送端协议实现）
+tests/      单元测试（重采样质量、时钟漂移仿真、配置、预缓冲门控）
+third_party/mbedtls  加密库源码（离线构建用）
+assets/     图标
 ```
 
-脚本使用 Windows 自带 IExpress，输出同名发布文件夹与 ZIP，均被 Git 忽略。包含安装器、中文快速开始、官方驱动下载链接和第三方完整许可文本。安装器不携带 VB-Cable，不自动播放或连接 HomePod。其安装/卸载测试方式见 [验证记录](VALIDATION.md)。
+## 开发文档
 
-## 音频与兼容边界
+软件结构、连接流程、日志说明、构建步骤和版本历史见 `docs\` 目录。
 
-WASAPI 采集支持 44100/48000 Hz、单/双声道、float32 或 PCM 16/24/32，内部保持浮点重采样/混合，最终输出 44100 Hz / 16-bit / 双声道。使用上游 AirPlay 2 实时 RAOP 与加密 ALAC，通过局域网传输。
-
-音频预缓冲目标 200 ms，欠载重新预缓冲；缺音边缘淡出/恢复淡入，时钟补偿限 ±2000 ppm。日志区分活跃欠载、空闲、预缓冲、UDP 发送错误和重传。
-
-引擎采集线程按 10 ms 一档从采集队列搬运音频，并依赖系统定时器精度保持在 1 ms 量级。若系统长期停留在默认的 15.6 ms 节拍（没有任何多媒体程序提升过定时器精度），主循环频率会降到约 64 Hz，搬运能力低于 44.1 kHz 实时速率，表现为连接后约 3 秒报“采集队列超过 1 秒”并断开。引擎线程现已调用 `timeBeginPeriod(1)` 消除该前提。
-
-本地与 HomePod 输出未对齐延迟。多应用精确时间戳对齐、任意多物理输出、完整 PIN/密码配对、IPv6/跨网段发现、设备切换自动恢复、自动更新尚未实现。主要面向无需 PIN 的 HomePod 临时配对。
-
-## 来源与许可
-
-新应用代码使用 Apache-2.0，见 [LICENSE](LICENSE)、[第三方来源](THIRD_PARTY.md) 和 [NOTICE](NOTICE)。协议代码以 [akustikrausch/airplay2-sender-cpp](https://github.com/akustikrausch/airplay2-sender-cpp) 提交 `fc913509039412790aa2427558d35178aa7842ea` 为基础，并保留其来源和许可。
-
-本地协议改动包括 transient Events 密钥派生、实时预缓冲/暂停恢复、缺音淡出、UDP 发送结果统计和对应假接收器测试。仓库直接包含修改后的 vendor 源码，无需初始化 Git 子模块。
-
-二次元图标为 AI 生成原图，本地转换为 ICO；原图、提示词与转换脚本保留于 assets。
+许可：应用代码 Apache-2.0；第三方组件见 THIRD_PARTY.md 与 vendor 目录内的许可文件。
